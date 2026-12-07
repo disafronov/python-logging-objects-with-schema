@@ -362,4 +362,4 @@ All keys are merged together - they are not replaced, only supplemented.
 - `None` and empty `set()` are semantically equivalent for `forbidden_keys` -
   both mean "no additional forbidden keys" and produce the same result
 
-<!--placeholder -->
+<!-- refactor: deps -->
