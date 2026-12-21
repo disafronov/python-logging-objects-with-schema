@@ -1,5 +1,6 @@
 """Tests for SchemaLogger behaviour mimicking logging.Logger."""
 
+import inspect
 import logging
 from io import StringIO
 from pathlib import Path
@@ -73,6 +74,27 @@ def test_schema_logger_reports_correct_caller_location(
     assert "hello from test" in output
     # The reported pathname should point to this test module, not schema_logger.py.
     assert output.split(":", 1)[0].endswith("test_logging_compatibility.py")
+
+
+def test_schema_logger_log_call_shape_matches_stdlib() -> None:
+    """The _log override must stay compatible with the stdlib call shape.
+
+    SchemaLogger calls logging.Logger._log with level, msg and args
+    positionally and the remaining arguments by keyword. Binding that exact
+    shape against the running interpreter catches incompatible stdlib changes
+    in the supported Python version matrix without turning a hypothetical
+    incompatibility into an application startup failure.
+    """
+    inspect.signature(logging.Logger._log).bind(
+        object(),  # self
+        logging.INFO,
+        "",
+        (),
+        exc_info=None,
+        extra=None,
+        stack_info=False,
+        stacklevel=1,
+    )
 
 
 def test_schema_logger_works_with_setloggerclass(
