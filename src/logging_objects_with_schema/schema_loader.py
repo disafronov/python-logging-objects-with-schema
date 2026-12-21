@@ -750,10 +750,10 @@ def _compile_schema_internal(
 
     Performance considerations:
         First compilation of a schema involves file I/O, JSON parsing, and tree
-        traversal. For typical schemas (< 1000 nodes), this takes < 10ms. All
-        subsequent calls for the same schema path and forbidden keys return
-        immediately from cache (< 0.1ms). The cache is process-wide and persists
-        for the application lifetime.
+        traversal, so its cost grows with schema size. Subsequent calls for the
+        same schema path and forbidden keys return the cached result without
+        repeating that work. The cache is process-wide and persists for the
+        application lifetime.
 
     Limitations:
         - Schema changes on disk are not automatically reloaded; the application

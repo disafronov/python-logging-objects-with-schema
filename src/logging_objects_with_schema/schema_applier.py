@@ -240,10 +240,8 @@ def _apply_schema_internal(
         Time complexity is O(n + m) where n is the number of leaves in the
         compiled schema and m is the number of fields in ``extra_values``.
         The function groups leaves by source field name to avoid redundant
-        validation when a single source is used by multiple leaves. For typical
-        schemas (< 100 leaves) and typical extra dictionaries (< 50 fields),
-        the overhead is negligible (< 1ms). Memory complexity is O(n + m) for
-        the output structures.
+        validation when a single source is used by multiple leaves. Memory
+        complexity is O(n + m) for the output structures.
 
     Limitations:
         - Very large ``extra_values`` dictionaries (> 1000 fields) may cause
