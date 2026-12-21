@@ -5,8 +5,13 @@ user-provided ``extra`` fields according to a compiled JSON schema. When
 validation problems are detected, they are logged as ERROR messages *after*
 the main log record has been emitted. The standard logging call API is
 preserved, but ``extra`` handling intentionally differs from ``logging.Logger``.
+
+The implementation overrides the private ``logging.Logger._log`` hook. Its
+expected signature is verified at import time, so an incompatible Python
+release fails loudly instead of silently misbehaving.
 """
 
+import inspect
 import json
 import logging
 import os
@@ -17,6 +22,65 @@ from typing import Any
 from .errors import _SchemaProblem
 from .schema_applier import _apply_schema_internal
 from .schema_loader import _compile_schema_internal, _CompiledSchema
+
+
+def _is_compatible_log_signature(signature: inspect.Signature) -> bool:
+    """Check whether ``Logger._log`` accepts the call shape used here.
+
+    ``SchemaLogger._log`` calls the parent implementation with ``level``,
+    ``msg`` and ``args`` positionally and with the remaining arguments passed
+    by keyword. ``Signature.bind`` validates exactly that shape, so renamed,
+    removed, or newly required parameters are detected without duplicating
+    the full stdlib signature (which may legitimately gain optional
+    parameters in future Python releases).
+
+    Args:
+        signature: Signature of ``logging.Logger._log`` to check.
+
+    Returns:
+        True if the signature accepts the call shape, False otherwise.
+    """
+    try:
+        signature.bind(
+            object(),  # self
+            logging.INFO,
+            "",
+            (),
+            exc_info=None,
+            extra=None,
+            stack_info=False,
+            stacklevel=1,
+        )
+    except TypeError:
+        return False
+    return True
+
+
+def _assert_supported_log_signature(signature: inspect.Signature) -> None:
+    """Fail loudly when the private ``Logger._log`` hook changes shape.
+
+    ``_log`` is private stdlib API, so its signature is not guaranteed across
+    Python releases. The project supports Python 3.11-3.14. If a release
+    changes the signature incompatibly, raising at import time is clearer
+    than a later, less obvious failure while logging.
+
+    Args:
+        signature: Signature of ``logging.Logger._log`` to check.
+
+    Raises:
+        RuntimeError: If the signature is incompatible with the call shape
+            used by :class:`SchemaLogger`.
+    """
+    if not _is_compatible_log_signature(signature):
+        raise RuntimeError(
+            "logging.Logger._log has an unsupported signature "
+            f"({signature}); SchemaLogger supports Python 3.11-3.14. "
+            "Update SchemaLogger._log for the new signature."
+        )
+
+
+# Import-time guard: turn a future incompatible stdlib change into a loud error.
+_assert_supported_log_signature(inspect.signature(logging.Logger._log))
 
 
 def _log_schema_problems_and_exit(problems: list[_SchemaProblem]) -> None:
@@ -104,6 +168,15 @@ class SchemaLogger(logging.Logger):
         super().__init__(name, level)
         self._schema: _CompiledSchema = compiled
 
+    # _log is deliberately overridden even though it is private stdlib API.
+    # It is the only interception point that exposes raw ``extra`` before the
+    # LogRecord is built *and* lets the validation-error record be emitted
+    # after the main record. Public alternatives cover only one half:
+    # ``makeRecord`` sees ``extra`` but runs before emission, while ``handle``
+    # runs after emission but only sees an already-built record where the
+    # original ``extra`` is indistinguishable from standard record attributes.
+    # The import-time guard above turns an incompatible stdlib change into a
+    # loud error instead of silent misbehaviour.
     def _log(
         self,
         level: int,
