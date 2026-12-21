@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from io import StringIO
@@ -13,6 +14,8 @@ import pytest
 from logging_objects_with_schema.errors import _SchemaProblem
 from logging_objects_with_schema.schema_logger import (
     SchemaLogger,
+    _assert_supported_log_signature,
+    _is_compatible_log_signature,
     _log_schema_problems_and_exit,
 )
 from tests.helpers import _write_schema
@@ -111,6 +114,75 @@ def test_log_schema_problems_and_exit_flushes_stderr() -> None:
     mock_stderr.flush.assert_called_once()
     # Verify write was called
     mock_stderr.write.assert_called_once()
+
+
+# Tests for the logging.Logger._log signature guard
+
+
+def test_is_compatible_log_signature_accepts_stdlib_signature() -> None:
+    """The stdlib Logger._log signature should be compatible on supported versions."""
+    assert _is_compatible_log_signature(inspect.signature(logging.Logger._log))
+
+
+def test_is_compatible_log_signature_accepts_new_defaulted_parameter() -> None:
+    """A new optional stdlib parameter should not be treated as a breaking change."""
+
+    def _log(
+        self,
+        level,
+        msg,
+        args,
+        exc_info=None,
+        extra=None,
+        stack_info=False,
+        stacklevel=1,
+        future_option=None,
+    ):
+        pass
+
+    assert _is_compatible_log_signature(inspect.signature(_log))
+
+
+def test_is_compatible_log_signature_rejects_missing_stacklevel() -> None:
+    """A missing stacklevel parameter is an incompatible change."""
+
+    def _log(self, level, msg, args, exc_info=None, extra=None, stack_info=False):
+        pass
+
+    assert not _is_compatible_log_signature(inspect.signature(_log))
+
+
+def test_is_compatible_log_signature_rejects_renamed_extra() -> None:
+    """A renamed extra parameter is an incompatible change."""
+
+    def _log(
+        self,
+        level,
+        msg,
+        args,
+        exc_info=None,
+        extra_fields=None,
+        stack_info=False,
+        stacklevel=1,
+    ):
+        pass
+
+    assert not _is_compatible_log_signature(inspect.signature(_log))
+
+
+def test_assert_supported_log_signature_accepts_stdlib_signature() -> None:
+    """The guard should accept the running interpreter's Logger._log signature."""
+    _assert_supported_log_signature(inspect.signature(logging.Logger._log))
+
+
+def test_assert_supported_log_signature_raises_for_incompatible_signature() -> None:
+    """The guard should fail loudly with the offending signature in the message."""
+
+    def _log(self, level, msg):
+        pass
+
+    with pytest.raises(RuntimeError, match="unsupported signature"):
+        _assert_supported_log_signature(inspect.signature(_log))
 
 
 # Tests for SchemaLogger.__init__
