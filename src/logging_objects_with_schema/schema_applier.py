@@ -182,8 +182,13 @@ def _strip_empty(node: Any) -> Any:
         result: dict[str, Any] = {}
         for k, v in node.items():
             v = _strip_empty(v)
-            if v != {} and v is not None:
-                result[k] = v
+            # Exact type check instead of ``v != {}``: values are arbitrary
+            # user objects, so user __eq__/__ne__ may raise or be expensive.
+            # ``type(v) is dict`` also avoids __class__/__bool__ lookups on
+            # user objects; emptiness only applies to plain dicts.
+            if v is None or (type(v) is dict and not v):
+                continue
+            result[k] = v
         return result
     return node
 
