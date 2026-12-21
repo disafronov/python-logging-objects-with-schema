@@ -165,8 +165,9 @@ instance is created. Termination uses `os._exit(1)` — bypassing `atexit`
 handlers and `finally` blocks — to prevent any cleanup code from running
 against a broken logger that was never fully registered.
 
-**Note**: The schema is compiled once per process and cached. Schema changes
-require an application restart to take effect. The library is thread-safe.
+**Note**: The schema is compiled once and cached per process in a bounded LRU
+cache. While the cached entry is retained, schema changes require an
+application restart to take effect. The library is thread-safe.
 
 A valid empty schema (`{}`) is allowed and will result in no `extra` fields
 being included in log records.

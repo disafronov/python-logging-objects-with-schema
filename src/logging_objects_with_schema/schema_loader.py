@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -126,6 +127,9 @@ _TYPE_MAP: Mapping[str, type] = {
 #    validation problems for a given schema file path. This avoids re-parsing
 #    and re-compiling the schema JSON on every logger creation. The cache key
 #    is a tuple of (absolute schema file path, frozenset of forbidden_keys).
+#    The cache is bounded: it keeps at most _SCHEMA_CACHE_MAX_SIZE entries and
+#    evicts the least recently used one, so processes that see many distinct
+#    schema paths or forbidden_keys sets cannot grow memory without bound.
 #
 # These caches work together: path cache finds the file location, compiled
 # cache stores the result of compiling that file. Both are thread-safe and
@@ -133,12 +137,64 @@ _TYPE_MAP: Mapping[str, type] = {
 
 # Compiled schema cache: Key is tuple of (absolute schema_path, frozenset of
 # forbidden_keys), Value is tuple of (_CompiledSchema, list[_SchemaProblem]).
-# This cache stores both successful compilations and failures (with problems list).
-_SCHEMA_CACHE: dict[
+# This cache stores both successful compilations and failures (with problems
+# list). It is an LRU cache: entries are moved to the most recently used end
+# on access and the least recently used entry is evicted when the cache grows
+# beyond _SCHEMA_CACHE_MAX_SIZE.
+_SCHEMA_CACHE_MAX_SIZE = 128
+
+_SCHEMA_CACHE: OrderedDict[
     tuple[Path, frozenset[str]], tuple[_CompiledSchema, list[_SchemaProblem]]
-] = {}
+] = OrderedDict()
 
 _cache_lock = threading.RLock()
+
+
+def _get_cached_schema(
+    cache_key: tuple[Path, frozenset[str]],
+) -> tuple[_CompiledSchema, list[_SchemaProblem]] | None:
+    """Return a cached compilation result and mark it as recently used.
+
+    The compiled schema cache is an LRU cache, so a hit moves the entry to
+    the most recently used end.
+
+    Note:
+        This function must be called while holding ``_cache_lock``.
+
+    Args:
+        cache_key: Tuple of (absolute schema path, forbidden keys).
+
+    Returns:
+        Cached tuple of (_CompiledSchema, list[_SchemaProblem]) or None on a
+        cache miss.
+    """
+    cached = _SCHEMA_CACHE.get(cache_key)
+    if cached is not None:
+        _SCHEMA_CACHE.move_to_end(cache_key)
+    return cached
+
+
+def _store_cached_schema(
+    cache_key: tuple[Path, frozenset[str]],
+    result: tuple[_CompiledSchema, list[_SchemaProblem]],
+) -> None:
+    """Store a compilation result, evicting least recently used entries.
+
+    Both successful compilations and failures are stored. The least recently
+    used entries are evicted while the cache exceeds ``_SCHEMA_CACHE_MAX_SIZE``.
+
+    Note:
+        This function must be called while holding ``_cache_lock``.
+
+    Args:
+        cache_key: Tuple of (absolute schema path, forbidden keys).
+        result: Tuple of (_CompiledSchema, list[_SchemaProblem]) to cache.
+    """
+    _SCHEMA_CACHE[cache_key] = result
+    _SCHEMA_CACHE.move_to_end(cache_key)
+    while len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX_SIZE:
+        _SCHEMA_CACHE.popitem(last=False)
+
 
 # Path cache: Cached absolute path to schema file (or expected location if not found)
 _resolved_schema_path: Path | None = None
@@ -729,12 +785,15 @@ def _compile_schema_internal(
 
     Results are cached process-wide: the cache key is a tuple of the absolute
     schema file path and the set of additional forbidden keys. The value is a
-    tuple ``(_CompiledSchema, list[_SchemaProblem])``. Once a schema for a
-    given path and forbidden keys set has been observed (including the cases
-    when it is missing or invalid), subsequent calls always return the cached
-    result without re-reading or re-compiling the schema. To pick up on-disk
-    changes to the schema, the application must restart the process. The schema
-    is cached process-wide and is thread-safe.
+    tuple ``(_CompiledSchema, list[_SchemaProblem])``. While an entry for a
+    given path and forbidden keys set is cached (including the cases when the
+    schema is missing or invalid), subsequent calls return it without
+    re-reading or re-compiling the schema. The cache is a bounded LRU cache
+    (at most ``_SCHEMA_CACHE_MAX_SIZE`` entries): least recently used entries
+    are evicted, after which the schema is recompiled on the next access. In
+    the common case of a single schema path and forbidden keys set, the entry
+    stays cached and on-disk changes to the schema require a process restart
+    to be picked up. The schema is cached process-wide and is thread-safe.
 
     Args:
         forbidden_keys: Additional forbidden root keys to check against.
@@ -752,12 +811,13 @@ def _compile_schema_internal(
         First compilation of a schema involves file I/O, JSON parsing, and tree
         traversal. For typical schemas (< 1000 nodes), this takes < 10ms. All
         subsequent calls for the same schema path and forbidden keys return
-        immediately from cache (< 0.1ms). The cache is process-wide and persists
-        for the application lifetime.
+        immediately from cache (< 0.1ms) while the entry remains cached. The
+        cache is process-wide and persists for the application lifetime.
 
     Limitations:
-        - Schema changes on disk are not automatically reloaded; the application
-          must be restarted to pick up changes
+        - Schema changes on disk are not reloaded while the cache entry
+          remains; the application must be restarted to reliably pick up
+          changes (an evicted entry is recompiled on next access)
         - Very large schemas (> 10,000 nodes) may cause noticeable compilation
           overhead on first load, but this is uncommon in practice
         - The cache uses absolute file paths and forbidden keys sets as keys, so
@@ -778,7 +838,7 @@ def _compile_schema_internal(
 
     # Fast path: check cache under lock before doing expensive compilation.
     with _cache_lock:
-        cached = _SCHEMA_CACHE.get(cache_key)
+        cached = _get_cached_schema(cache_key)
     if cached is not None:
         return cached
 
@@ -791,10 +851,10 @@ def _compile_schema_internal(
         result = _create_empty_compiled_schema_with_problems(problems)
         # DCL: another thread may have stored a result while we handled the error.
         with _cache_lock:
-            cached = _SCHEMA_CACHE.get(cache_key)
+            cached = _get_cached_schema(cache_key)
             if cached is not None:
                 return cached
-            _SCHEMA_CACHE[cache_key] = result
+            _store_cached_schema(cache_key, result)
         return result
 
     _check_root_conflicts(raw_schema, problems, forbidden_keys)
@@ -816,9 +876,9 @@ def _compile_schema_internal(
 
     # DCL: another thread may have stored a result while we compiled.
     with _cache_lock:
-        cached = _SCHEMA_CACHE.get(cache_key)
+        cached = _get_cached_schema(cache_key)
         if cached is not None:
             return cached
-        _SCHEMA_CACHE[cache_key] = result
+        _store_cached_schema(cache_key, result)
 
     return result

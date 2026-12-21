@@ -12,6 +12,7 @@ import pytest
 import logging_objects_with_schema.schema_loader as schema_loader
 from logging_objects_with_schema.errors import _SchemaProblem
 from logging_objects_with_schema.schema_loader import (
+    _SCHEMA_CACHE_MAX_SIZE,
     _SCHEMA_FILE_NAME,
     MAX_SCHEMA_DEPTH,
 )
@@ -1698,6 +1699,11 @@ def test_compile_schema_internal_uses_cached_result_during_exception_handling(
         def get(self, key: Path) -> tuple[_CompiledSchema, list[_SchemaProblem]] | None:
             return mock_cache_get(key)
 
+        def move_to_end(self, key: Path) -> None:
+            """No-op: the mock simulates lookups and stores nothing."""
+
+            pass
+
     mock_cache = MockCache()
     monkeypatch.setattr(schema_loader, "_SCHEMA_CACHE", mock_cache)
 
@@ -1727,6 +1733,59 @@ def test_compile_schema_internal_uses_cached_result_during_exception_handling(
         # Restore original
         monkeypatch.setattr(schema_loader, "_load_raw_schema", original_load)
         monkeypatch.setattr(schema_loader, "_SCHEMA_CACHE", original_cache)
+
+
+def test_compile_schema_internal_uses_cached_result_after_concurrent_compilation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compile_schema_internal should return a result cached by another thread.
+
+    While this thread compiles the schema, another thread may store a result.
+    The double-checked locking path after compilation must return that result
+    instead of overwriting it.
+    """
+    monkeypatch.chdir(tmp_path)
+    _write_schema(
+        tmp_path,
+        {"ServicePayload": {"RequestID": {"type": "str", "source": "request_id"}}},
+    )
+
+    # Clear caches first to ensure we don't hit the fast-path check.
+    with schema_loader._cache_lock:
+        schema_loader._SCHEMA_CACHE.clear()
+    with schema_loader._path_cache_lock:
+        schema_loader._resolved_schema_path = None
+        schema_loader._cached_cwd = None
+
+    pre_cached_result = (
+        _CompiledSchema(leaves=[]),
+        [_SchemaProblem("Pre-cached result")],
+    )
+    call_count = 0
+
+    # First get() is the fast-path check, subsequent ones simulate another
+    # thread having filled the cache while this thread was compiling.
+    class MockCache(dict):
+        def get(self, key: Path) -> tuple[_CompiledSchema, list[_SchemaProblem]] | None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return None
+            return pre_cached_result
+
+        def move_to_end(self, key: Path) -> None:
+            """No-op: the mock simulates lookups and stores nothing."""
+
+            pass
+
+    monkeypatch.setattr(schema_loader, "_SCHEMA_CACHE", MockCache())
+
+    result, problems = compile_schema_internal()
+
+    assert result is pre_cached_result[0]
+    assert problems is pre_cached_result[1]
+    assert call_count == 2
 
 
 def test_check_root_conflicts_with_additional_forbidden_keys() -> None:
@@ -1838,6 +1897,54 @@ def test_compile_schema_internal_caches_by_forbidden_keys(
     compiled3, problems3 = compile_schema_internal(forbidden_keys={"some_key"})
     assert compiled3 is not compiled1  # Different cache entry
     assert not problems3
+
+
+def test_compile_schema_internal_cache_is_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_SCHEMA_CACHE should never exceed _SCHEMA_CACHE_MAX_SIZE entries."""
+    monkeypatch.chdir(tmp_path)
+    _write_schema(
+        tmp_path,
+        {"ServicePayload": {"RequestID": {"type": "str", "source": "request_id"}}},
+    )
+
+    for index in range(_SCHEMA_CACHE_MAX_SIZE + 5):
+        compile_schema_internal(forbidden_keys={f"key_{index}"})
+
+    with schema_loader._cache_lock:
+        assert len(schema_loader._SCHEMA_CACHE) == _SCHEMA_CACHE_MAX_SIZE
+
+
+def test_compile_schema_internal_cache_evicts_least_recently_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache hit refreshes recency, so the oldest untouched entry is evicted."""
+    monkeypatch.chdir(tmp_path)
+    _write_schema(
+        tmp_path,
+        {"ServicePayload": {"RequestID": {"type": "str", "source": "request_id"}}},
+    )
+    schema_path = (tmp_path / _SCHEMA_FILE_NAME).resolve()
+    first_key = (schema_path, frozenset({"first"}))
+    second_key = (schema_path, frozenset({"second"}))
+
+    compile_schema_internal(forbidden_keys={"first"})
+    compile_schema_internal(forbidden_keys={"second"})
+    # Hit the first entry so it becomes the most recently used one.
+    compile_schema_internal(forbidden_keys={"first"})
+
+    # Fill the cache up to its limit: the untouched "second" entry is evicted.
+    for index in range(_SCHEMA_CACHE_MAX_SIZE - 1):
+        compile_schema_internal(forbidden_keys={f"key_{index}"})
+
+    with schema_loader._cache_lock:
+        cached_keys = list(schema_loader._SCHEMA_CACHE)
+
+    assert first_key in cached_keys
+    assert second_key not in cached_keys
 
 
 def test_node_with_only_item_type_as_string_produces_problem(
