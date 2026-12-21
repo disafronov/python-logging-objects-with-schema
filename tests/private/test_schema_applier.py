@@ -72,6 +72,40 @@ def test_strip_empty_preserves_non_dict_values() -> None:
     assert result == input_data
 
 
+def test_strip_empty_preserves_falsy_non_dict_values() -> None:
+    """strip_empty should preserve falsy values that are not None or empty dicts."""
+    input_data = {
+        "a": 0,
+        "b": 0.0,
+        "c": "",
+        "d": [],
+        "e": False,
+    }
+    result = strip_empty(input_data)
+    assert result == input_data
+
+
+def test_strip_empty_does_not_invoke_user_equality() -> None:
+    """strip_empty must not call user __eq__/__ne__ on arbitrary payload values."""
+
+    class HostileEquality:
+        """Value whose equality protocol raises when invoked."""
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("__eq__ must not be called")
+
+        def __ne__(self, other: object) -> bool:
+            raise AssertionError("__ne__ must not be called")
+
+        def __hash__(self) -> int:
+            return 0
+
+    value = HostileEquality()
+    result = strip_empty({"field": value})
+    assert list(result) == ["field"]
+    assert result["field"] is value
+
+
 def test_apply_schema_empty_schema_returns_empty() -> None:
     """apply_schema_internal with empty schema should return empty dict and problems."""
     import json
